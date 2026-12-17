@@ -22,3 +22,5 @@
 # 本地开发记录和验证日志均不进入Git跟踪。
 /docs/
 /.agent_guide/
+/AGENTS.md
+/agent-skills/

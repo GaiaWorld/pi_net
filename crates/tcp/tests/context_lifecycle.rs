@@ -287,6 +287,39 @@ fn pair() -> (TcpSocket, TcpStream) {
         1, 4096, 4096, TlsConfig::Empty), client)
 }
 
+/// 直接检查通知通道（channel），避免连接池（connection pool）跳过重复通知而掩盖发送次数。
+fn tcp_close_once_case() {
+    let (mut socket, _client) = pair();
+    let token = mio::Token(1);
+    socket.set_token(Some(token));
+    let (tx, rx) = bounded(2);
+    socket.set_close_listener(Some(tx));
+    let pending = socket.read_ready(1).unwrap();
+
+    socket.close(Err(std::io::ErrorKind::ConnectionReset.into())).unwrap();
+    assert!(socket.is_closed());
+    assert_eq!(pending.now_or_never(), Some(0));
+    assert_eq!(rx.len(), 1);
+    socket.close(Ok(())).unwrap();
+    assert_eq!(rx.len(), 1);
+    let (received, reason) = rx.try_recv().unwrap();
+    assert_eq!(received, token);
+    assert_eq!(reason.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// 接收端已断开时，首次关闭（close）仍须报告发送失败，重复关闭（close）不重试。
+fn tcp_close_disconnected_case() {
+    let (mut socket, _client) = pair();
+    socket.set_token(Some(mio::Token(1)));
+    let (tx, rx) = bounded(1);
+    socket.set_close_listener(Some(tx));
+    drop(rx);
+
+    assert_eq!(socket.close(Ok(())).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    assert!(socket.is_closed());
+    socket.close(Ok(())).unwrap();
+}
+
 /// BL-V03：重复set_handle及全部镜像（SocketImage）共享同一绑定（binding），手工解除后取得一致。
 fn mirrors_case() {
     let (mut socket, _client) = pair();
@@ -492,6 +525,8 @@ fn test_lifecycle_child() {
         "tcp_direct" => network_case::<TcpSocket>(false, Mode::Direct),
         "tcp_cache" => network_case::<TcpSocket>(false, Mode::Cache),
         "tcp_pending" => network_case::<TcpSocket>(false, Mode::Pending),
+        "tcp_close_once" => tcp_close_once_case(),
+        "tcp_close_disconnected" => tcp_close_disconnected_case(),
         "tls_direct" => network_case::<TlsSocket>(true, Mode::Direct),
         "tls_cache" => network_case::<TlsSocket>(true, Mode::Cache),
         "tls_pending" => network_case::<TlsSocket>(true, Mode::Pending),
@@ -549,6 +584,12 @@ fn test_tls_cache() { run_child("tls_cache"); }
 /// BL-V01：TCP关闭回调（closed callback）等待时不提前解除。
 #[test]
 fn test_tcp_pending() { run_child("tcp_pending"); }
+/// 在本机回环（loopback）上串行调用 `TcpSocket::close`，检查等待读取结束且仅通知首次原因。
+#[test]
+fn test_tcp_close_once() { run_child("tcp_close_once"); }
+/// 在本机回环（loopback）上串行调用 `TcpSocket::close`，检查通知失败后仍已关闭且不重试。
+#[test]
+fn test_tcp_close_disconnected() { run_child("tcp_close_disconnected"); }
 /// BL-V01：TLS关闭回调（closed callback）等待时不提前解除。
 #[test]
 fn test_tls_pending() { run_child("tls_pending"); }

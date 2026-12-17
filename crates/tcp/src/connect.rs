@@ -838,13 +838,26 @@ impl Socket for TcpSocket {
         r
     }
 
+    /// 首次关闭（close）将等待读取的结果设为 0，有监听器（listener）和令牌（Token）时才发送
+    /// `reason`，其中 `Ok(())` 表示正常关闭（close），`Err` 携带原始错误。
+    /// 接收端已断开时返回 `BrokenPipe`，仍保持已关闭。重复调用直接返回 `Ok(())`，不补发通知。
+    /// 返回成功不代表关闭回调（closed callback）已经完成。
+    ///
+    /// 独占访问时同步调用。自身时间与额外空间均为 O(1)，不计等待、唤醒和外部析构（Drop）。
+    /// 唤醒前可能等待锁（lock）。手工装配（manual assembly）的有界通道（bounded channel）
+    /// 已满时发送会阻塞，请确保接收端能独立运行。
+    ///
+    /// ```
+    /// use pi_tcp::{connect::TcpSocket, Socket};
+    ///
+    /// fn finish(socket: &mut TcpSocket) -> std::io::Result<()> {
+    ///     socket.close(Ok(())) // 将首次通知错误交给调用方（caller）处理。
+    /// }
+    /// ```
     fn close(&mut self, reason: Result<()>) -> Result<()> {
-        //更新连接状态为已关闭
-        if let Ok(true) = self.closed.compare_exchange(false,
-                                                       true,
-                                                       Ordering::AcqRel,
-                                                       Ordering::Relaxed) {
-            //当前已关闭，则忽略
+        // 比较交换（compare-and-exchange）成功返回旧值 false，失败才表示已关闭。
+        // 见 context_lifecycle 的 test_tcp_close_once 和 test_tcp_close_disconnected。
+        if self.closed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return Ok(());
         }
 
