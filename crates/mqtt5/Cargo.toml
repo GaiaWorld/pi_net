@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Single-node MQTT 5 and 3.1.1 QoS 0 broker over pi_net"
+repository = "https://github.com/GaiaWorld/pi_net/tree/crateio"
 
 [dependencies]
 mqtt-protocol-core = "=0.7.9"

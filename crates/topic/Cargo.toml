@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Thread-safe MQTT topic filter index"
+repository = "https://github.com/GaiaWorld/pi_net/tree/crateio"
 
 [dependencies]
 zenoh-keyexpr = { version = "=1.10.2", default-features = false }
