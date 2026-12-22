@@ -1,0 +1,19 @@
+[package]
+name = "pi_mqtt5"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Single-node MQTT 5 and 3.1.1 QoS 0 broker over pi_net"
+
+[dependencies]
+mqtt-protocol-core = "=0.7.9"
+pi_topic = { path = "../topic", version = "0.1" }
+tcp = { package = "pi_tcp", path = "../tcp", version = "0.8" }
+ws = { package = "pi_ws", path = "../ws", version = "0.9" }
+pi-async-rt = "0.5.17"
+futures = { version = "0.3", features = ["thread-pool"] }
+httparse = "1"
+parking_lot = "0.12"
+uuid = { version = "1", features = ["v4"] }
+async-channel = "2"
+async-io = "2"
