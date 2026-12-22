@@ -23,6 +23,9 @@ use pi_tcp::server::{PortsAdapter, PortsAdapterFactory, SocketListener};
 use pi_tcp::tls_connect::TlsSocket;
 use pi_tcp::utils::TlsConfig;
 
+#[path = "support/hibernate_close.rs"]
+mod hibernate_close;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode { Direct, Cache, Pending }
 
@@ -209,6 +212,11 @@ fn client(tls: bool, address: SocketAddr) -> Box<dyn ReadWrite> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
     if !tls { return Box::new(stream); }
+    Box::new(rustls::StreamOwned::new(tls_client(), stream))
+}
+
+/// 两种关闭验证共用同一信任根与服务端名称，均实际完成加密握手（TLS handshake）。
+fn tls_client() -> rustls::ClientConnection {
     let mut roots = rustls::RootCertStore::empty();
     let mut pem = std::io::Cursor::new(include_bytes!("fixtures/hibernate-ca.pem"));
     for bytes in rustls_pemfile::certs(&mut pem).unwrap() {
@@ -216,8 +224,7 @@ fn client(tls: bool, address: SocketAddr) -> Box<dyn ReadWrite> {
     }
     let config = rustls::ClientConfig::builder().with_safe_defaults()
         .with_root_certificates(roots).with_no_client_auth();
-    let connection = rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap();
-    Box::new(rustls::StreamOwned::new(connection, stream))
+    rustls::ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap()
 }
 
 trait ReadWrite: Read + Write {}
@@ -533,6 +540,7 @@ fn test_lifecycle_child() {
         "mirrors" => mirrors_case(),
         "rejected" => rejected_preparation_case(),
         "previous_pending" => paused_previous_connection_case(),
+        mode if mode.starts_with("hibernate_") => hibernate_close::run(mode),
         _ => unreachable!(),
     }
 }

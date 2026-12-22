@@ -596,12 +596,12 @@ pub trait Socket: Sized + 'static {
     /// 判断当前连接是否已休眠
     fn is_hibernated(&self) -> bool;
 
-    /// 当前连接已休眠，则新的任务必须加入等待任务队列中
+    /// 内置连接休眠期间暂存新任务（task）。关闭后不再接收，未开始的任务由连接池（connection pool）释放。
     fn push_hibernated_task<F>(&self,
                                task: F)
         where F: Future<Output = ()> + 'static;
 
-    /// 开始执行连接休眠时加入的任务，当前任务执行完成后自动执行下一个任务，直到任务队列为空
+    /// 内置连接依次执行休眠期间积压的任务（task），直到队列为空或连接关闭。已开始的一项可完成。
     fn run_hibernated_tasks(&self);
 
     /// 获取当前连接的休眠对象，返回空表示连接已关闭
@@ -1004,14 +1004,15 @@ impl<S: Socket> SocketHandle<S> {
         }
     }
 
-    /// 线程安全的开始执行连接休眠时加入的任务，当前任务执行完成后自动执行下一个任务，直到任务队列为空
+    /// 交给所属运行时（owner runtime）执行积压任务（task）。内置连接关闭后不再取下一项。
     pub fn run_hibernated_tasks(&self) {
         unsafe {
             (&*self.0.inner.get()).run_hibernated_tasks();
         }
     }
 
-    /// 线程安全的异步休眠当前连接，直到被唤醒
+    /// 创建休眠对象（Hibernate）。内置连接已关闭时返回 `None`，否则由所属运行时（owner runtime）
+    /// 推进。允许内部或外部唤醒（wakeup）。恢复完成前关闭时保留具体错误，否则返回连接已中止（ConnectionAborted）。
     pub fn hibernate(&self,
                      handle: SocketHandle<S>,
                      ready: Ready) -> Option<Hibernate<S>> {

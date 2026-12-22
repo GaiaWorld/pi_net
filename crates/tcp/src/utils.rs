@@ -1,4 +1,4 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::rc::Rc;
 use std::fs::File;
 use std::pin::Pin;
@@ -991,6 +991,8 @@ impl<'a, S: Stream> DerefMut for SharedRefMut<'a, S> {
 /// 由连接所属运行时轮询，使用连接句柄的 `wakeup` 发布成功或错误结果。Pending
 /// 不表示线程停止；每次轮询仍有短同步锁和原事件重新登记开销，锁竞争可能等待。
 /// 不应在完成后再次轮询，也不要持有该调用链需要的锁等待休眠完成。
+/// 内置普通连接（TCP）和加密连接（TLS）在恢复完成前关闭时，保留已发布的具体错误，
+/// 否则返回实际登记错误或连接已中止（ConnectionAborted）。已关闭时不再重新登记。
 /// 关联 `hibernate_regression` 的 TCP/TLS 真实专项和局部分支单元，及外部唤醒基准。
 // TCP-HIB-REPAIR-001/D-HIB-07仅修订锁序/通知，不扩展原SocketHandle的整体引用边界。
 pub struct Hibernate<S: Socket>(Arc<InnerHibernate<S>>);
@@ -999,6 +1001,14 @@ impl<S: Socket> Clone for Hibernate<S> {
     fn clone(&self) -> Self {
         Hibernate(self.0.clone())
     }
+}
+
+// TCP-HIB-CLOSE-20261222。休眠（Hibernate）与连接池（connection pool）按相同的实际类型
+// 判断是否适用关闭优先。第三方保留原行为。只比较类型标识（TypeId），无分配，耗时 O(1)。
+#[inline]
+pub(crate) fn is_builtin_socket<S: Socket>() -> bool {
+    TypeId::of::<S>() == TypeId::of::<crate::connect::TcpSocket>()
+        || TypeId::of::<S>() == TypeId::of::<crate::tls_connect::TlsSocket>()
 }
 
 impl<S: Socket> Future for Hibernate<S> {
@@ -1012,6 +1022,10 @@ impl<S: Socket> Future for Hibernate<S> {
         let mut incoming = Some(cx.waker().clone());
         let mut retired_waker = None;
         let mut stored_result;
+        let mut register_error;
+        // TCP-HIB-CLOSE-20261222：只读内置镜像（SocketImage）已有的关闭标志。
+        let builtin = is_builtin_socket::<S>();
+        let closed = || builtin && self.0.handle.is_closed();
         let (polled, run_tasks) = {
             let mut locked = self.0.waker.lock();
 
@@ -1020,8 +1034,19 @@ impl<S: Socket> Future for Hibernate<S> {
             hibernate_regression::after_poll_waker_lock(&*self);
 
             stored_result = self.0.result.0.borrow_mut().take();
-            // 保持原先先取结果、再重新登记事件的顺序，不持锁await或执行通知。
-            if let Err(e) = self.0.handle.reregister_interest(self.0.ready.clone()) {
+            // 关闭优先。首次推进也可能晚于关闭，不能用重新登记（reregister）探测是否已关闭。
+            // 恢复结束再查一次，未选中的错误在锁（lock）外析构。见 hibernate_close。
+            register_error = if closed() {
+                None
+            } else {
+                self.0.handle.reregister_interest(self.0.ready.clone()).err()
+            };
+            if closed() {
+                let error = stored_result.take().and_then(Result::err)
+                    .or_else(|| register_error.take())
+                    .unwrap_or_else(|| ErrorKind::ConnectionAborted.into());
+                (Poll::Ready(Err(error)), false)
+            } else if let Some(e) = register_error.take() {
                 (Poll::Ready(Err(e)), false)
             } else if let Some(result) = stored_result.take() {
                 (Poll::Ready(result), true)
@@ -1029,11 +1054,24 @@ impl<S: Socket> Future for Hibernate<S> {
                 // set_hibernate只短持H；获取为W→H，离开该调用先释放H。
                 if self.0.handle.set_hibernate(self.clone()) {
                     retired_waker = locked.replace(incoming.take().unwrap());
-                } else {
-                    self.0.handle.set_hibernate_wakers(incoming.take().unwrap());
-                    self.0.waker_status.store(1, Ordering::Relaxed);
+                } else if !closed() {
+                    if builtin {
+                        // 内置连接可能因关闭而拒收并析构唤醒器（Waker）。先在原保护内标记重试，
+                        // 再释放保护。队列由自己的锁（lock）协调，关闭清理与推进同属一个线程。
+                        self.0.waker_status.store(1, Ordering::Relaxed);
+                        drop(locked);
+                        self.0.handle.set_hibernate_wakers(incoming.take().unwrap());
+                    } else {
+                        self.0.handle.set_hibernate_wakers(incoming.take().unwrap());
+                        self.0.waker_status.store(1, Ordering::Relaxed);
+                    }
                 }
-                (Poll::Pending, false)
+                // 槽被占用仍然等待，关闭拒绝登记则不再等待一个不会到来的事件。
+                if closed() {
+                    (Poll::Ready(Err(ErrorKind::ConnectionAborted.into())), false)
+                } else {
+                    (Poll::Pending, false)
+                }
             }
         };
         if run_tasks {
@@ -1079,6 +1117,21 @@ impl<S: Socket> Hibernate<S> {
     // 不比较UID；候选自身的Arc保活使并发槽换代不会复用候选地址。
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    // TCP-HIB-CLOSE-20261222：池已取走本次休眠及其他等待者，连接借用（borrow）已经结束。
+    // 当前唤醒器（Waker）只取一次，短暂持锁，通知可重入。已发布的结果仍由 poll 领取。
+    // 时间随实际通知数线性增长，无额外分配。见 hibernate_close 的 test_cancelled、test_waiting。
+    pub(crate) fn wake_on_close(current: Option<Self>, others: std::collections::VecDeque<Waker>) {
+        if let Some(ref sleep) = current {
+            let waker = sleep.0.waker.lock().take();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        for waker in others {
+            waker.wake();
+        }
     }
 
     // TCP-HIB-REPAIR-001/D-HIB-07：仅供TCP/TLS两个内部调用点协调一次唤醒。

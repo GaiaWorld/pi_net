@@ -136,6 +136,21 @@ impl Drop for TcpSocket {
 }
 
 impl TcpSocket {
+    // TCP-HIB-CLOSE-20261222：只由连接池（connection pool）在所属线程（owner thread）调用。
+    // 直接投递的关闭事件也须阻止重新登记。三个锁（lock）分别短持，移交已有队列为 O(1)。
+    // 返回值只持有移出内容，结束连接借用（borrow）后立即执行，通知和析构（Drop）可重入。
+    // 见 hibernate_close 的 test_cancelled、test_queued 和 test_waiting。
+    pub(crate) fn take_hibernation_on_close(&self) -> impl FnOnce() + 'static {
+        self.closed.store(true, Ordering::Release);
+        let current = self.hibernate.lock().take();
+        let others = std::mem::take(&mut *self.hibernate_wakers.lock());
+        let tasks = std::mem::take(&mut *self.hibernated_queue.lock());
+        move || {
+            Hibernate::wake_on_close(current, others);
+            drop(tasks);
+        }
+    }
+
     /// 克隆（clone）同一连接（socket）的不透明绑定（opaque binding），供冷装配（cold assembly）。
     ///
     /// 无额外入参，只增加控制Arc持有；不读取本地Rc或准备/解除。O(1)时间/空间、
@@ -731,20 +746,27 @@ impl Socket for TcpSocket {
             task.await;
         }.boxed_local();
 
-        self.hibernated_queue.lock().push_back(boxed);
+        // 关闭后不再保留迟到的任务（task），被拒绝的任务在队列锁（lock）外归还。
+        let mut queue = self.hibernated_queue.lock();
+        if !self.is_closed() {
+            queue.push_back(boxed);
+        }
     }
 
     fn run_hibernated_tasks(&self) {
         if let Some(rt) = &self.rt {
             let hibernated_queue = self.hibernated_queue.clone();
+            let closed = self.closed.clone();
 
             rt.send(async move {
                 loop {
                     let task = {
-                        //立即释放锁，防止锁重入
-                        hibernated_queue
-                            .lock()
-                            .pop_front()
+                        // 当前任务（task）可在等待期间关闭连接，下一项留给池回收。见 hibernate_close::test_running。
+                        let mut queue = hibernated_queue.lock();
+                        if closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        queue.pop_front()
                     };
 
                     if let Some(task) = task {
@@ -774,8 +796,8 @@ impl Socket for TcpSocket {
 
     fn set_hibernate(&self, hibernate: Hibernate<Self>) -> bool {
         let mut locked = self.hibernate.lock();
-        if locked.is_some() {
-            //当前连接已设置了休眠对象，则返回失败
+        if self.is_closed() || locked.is_some() {
+            // 休眠对象（Hibernate）可能在关闭前构造，实际安装时再次核对。
             return false;
         }
 
@@ -784,10 +806,10 @@ impl Socket for TcpSocket {
     }
 
     fn set_hibernate_wakers(&self, waker: Waker) {
-        self
-            .hibernate_wakers
-            .lock()
-            .push_back(waker);
+        let mut others = self.hibernate_wakers.lock();
+        if !self.is_closed() {
+            others.push_back(waker);
+        }
     }
 
     // TCP-HIB-REPAIR-001/D-HIB-07：仅快照时独立持H，不持H等待W。

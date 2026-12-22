@@ -571,20 +571,27 @@ impl Socket for TlsSocket {
             task.await;
         }.boxed_local();
 
-        self.hibernated_queue.lock().push_back(boxed);
+        // 关闭后不再保留迟到的任务（task），被拒绝的任务在队列锁（lock）外归还。
+        let mut queue = self.hibernated_queue.lock();
+        if !self.is_closed() {
+            queue.push_back(boxed);
+        }
     }
 
     fn run_hibernated_tasks(&self) {
         if let Some(rt) = &self.rt {
             let hibernated_queue = self.hibernated_queue.clone();
+            let closed = self.closed.clone();
 
             rt.send(async move {
                 loop {
                     let task = {
-                        //立即释放锁，防止锁重入
-                        hibernated_queue
-                            .lock()
-                            .pop_front()
+                        // 当前任务（task）可在等待期间关闭连接，下一项留给池回收。见 hibernate_close::test_running。
+                        let mut queue = hibernated_queue.lock();
+                        if closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        queue.pop_front()
                     };
 
                     if let Some(task) = task {
@@ -614,8 +621,8 @@ impl Socket for TlsSocket {
 
     fn set_hibernate(&self, hibernate: Hibernate<Self>) -> bool {
         let mut locked = self.hibernate.lock();
-        if locked.is_some() {
-            //当前连接已设置了休眠对象，则返回失败
+        if self.is_closed() || locked.is_some() {
+            // 休眠对象（Hibernate）可能在关闭前构造，实际安装时再次核对。
             return false;
         }
 
@@ -624,10 +631,10 @@ impl Socket for TlsSocket {
     }
 
     fn set_hibernate_wakers(&self, waker: Waker) {
-        self
-            .hibernate_wakers
-            .lock()
-            .push_back(waker);
+        let mut others = self.hibernate_wakers.lock();
+        if !self.is_closed() {
+            others.push_back(waker);
+        }
     }
 
     // TCP-HIB-REPAIR-001/D-HIB-07：与TCP相同，独立H快照先释放；随后仅W→H，
@@ -676,13 +683,28 @@ impl Socket for TlsSocket {
         r
     }
 
+    /// 首次关闭（close）服务端连接时，`reason` 为 `Ok(())` 表示正常结束，`Err(e)` 表示因 `e` 关闭。
+    /// 已有等待读取以零字节结束。尝试写出对端结束通知（close_notify），即使写失败也向已接管
+    /// 本连接的连接池（connection pool）投递首次原因。重复关闭直接成功，不补发任一通知。
+    ///
+    /// 写失败或投递失败返回管道断开（BrokenPipe）。两者都失败时以投递失败为主并保留写错误。
+    /// 成功不保证对端已收到通知或关闭回调（closed callback）已完成。手工装配缺少通知通道
+    /// （channel）或令牌（Token）时跳过投递。客户端（client）分支尚未实现。
+    ///
+    /// 须独占连接并同步调用。等待读取的锁（lock）可能有竞争，唤醒器（Waker）可能同步执行，
+    /// 不得重入访问本连接。手工使用的有界通道（bounded channel）已满时会阻塞。
+    /// 状态处理耗时和额外空间均为 O(1)，另计一次加密连接（TLS）写入、错误信息和上述等待成本。
+    ///
+    /// ```no_run
+    /// use pi_tcp::{Socket, tls_connect::TlsSocket};
+    /// fn finish(socket: &mut TlsSocket) -> std::io::Result<()> {
+    ///     socket.close(Ok(()))
+    /// }
+    /// ```
     fn close(&mut self, reason: Result<()>) -> Result<()> {
-        //更新连接状态为已关闭
-        if let Ok(true) = self.closed.compare_exchange(false,
-                                                       true,
-                                                       Ordering::AcqRel,
-                                                       Ordering::Relaxed) {
-            //当前已关闭，则忽略
+        // TCP-TLS-CLOSE-20261222：只有首次比较交换（compare-and-exchange）成功才负责通知。
+        // 关联 hibernate_close 的 test_notifications、test_write_error。
+        if self.closed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return Ok(());
         }
 
@@ -693,8 +715,8 @@ impl Socket for TlsSocket {
             self.ready_len = 0; //重置异步准备读取已就绪的字节数
         }
 
-        //通知Tls连接的对端连接已关闭
-        match &mut self.tls_connect {
+        // 保留原写入错误给调用方（caller），不要让写失败跳过池清理。
+        let write_result = match &mut self.tls_connect {
             TlsConnect::Client(con) => {
                 //通知客户端Tls连接的对端连接已关闭
                 unimplemented!();
@@ -702,30 +724,47 @@ impl Socket for TlsSocket {
             TlsConnect::Server(con) => {
                 //通知服务端Tls连接的对端连接已关闭
                 con.send_close_notify();
-                if let Err(e) = self.do_tls_write() {
-                    return Err(Error::new(ErrorKind::BrokenPipe, format!("Close tls socket failed, token: {:?}, remote: {:?}, local: {:?}, reason: {:?}",
-                                                                         self.get_token(),
-                                                                         self.get_remote(),
-                                                                         self.get_local(),
-                                                                         e)))
-                }
+                self.do_tls_write().map(|_| ()).map_err(|e| {
+                    Error::new(ErrorKind::BrokenPipe, format!(
+                        "Close tls socket failed, token: {:?}, remote: {:?}, local: {:?}, reason: {:?}",
+                        self.get_token(), self.get_remote(), self.get_local(), e))
+                })
             },
-        }
+        };
 
-        //通知Tls连接的监听器连接已关闭
+        // 首次原因原样移交给池，投递失败时保留两处错误的来源。
         if let Some(listener) = &self.close_listener {
             if let Some(token) = self.get_token() {
                 if let Err(e) = listener.send((token.clone(), reason)) {
+                    if let Err(write_error) = write_result {
+                        return Err(Error::new(ErrorKind::BrokenPipe,
+                            format!("TLS close channel failed ({e}), {write_error}")));
+                    }
                     return Err(Error::new(ErrorKind::BrokenPipe, e));
                 }
             }
         }
 
-        Ok(())
+        write_result
     }
 }
 
 impl TlsSocket {
+    // TCP-HIB-CLOSE-20261222：只由连接池（connection pool）在所属线程（owner thread）调用。
+    // 直接投递的关闭事件也须阻止重新登记。三个锁（lock）分别短持，移交已有队列为 O(1)。
+    // 返回值只持有移出内容，结束连接借用（borrow）后立即执行，通知和析构（Drop）可重入。
+    // 见 hibernate_close 的 test_cancelled、test_queued 和 test_waiting。
+    pub(crate) fn take_hibernation_on_close(&self) -> impl FnOnce() + 'static {
+        self.closed.store(true, Ordering::Release);
+        let current = self.hibernate.lock().take();
+        let others = std::mem::take(&mut *self.hibernate_wakers.lock());
+        let tasks = std::mem::take(&mut *self.hibernated_queue.lock());
+        move || {
+            Hibernate::wake_on_close(current, others);
+            drop(tasks);
+        }
+    }
+
     /// 克隆（clone）同一连接（socket）的不透明绑定（opaque binding），供冷装配（cold assembly）。
     ///
     /// 无额外入参，只增加控制Arc持有；不读取本地Rc或准备/解除。O(1)时间/空间、

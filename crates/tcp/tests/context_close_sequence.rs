@@ -47,7 +47,7 @@ impl AsyncService<TcpSocket> for Service {
     }
 }
 
-/// 第一连接（connection）处理完成后再建立第二连接（connection），可观察完整令牌（full token）隔离。
+/// 两条连接同批关闭，或第一条关闭后复用其位置，核对完整令牌（full token）隔离。
 #[test]
 #[ignore]
 fn test_close_sequence_child() {
@@ -82,12 +82,21 @@ fn test_close_sequence_child() {
     let second = connected_rx.recv_timeout(Duration::from_secs(3)).unwrap();
     let second_token = *second.get_token();
     assert_ne!(first_token, second_token);
+    if mode == "late" {
+        // 同一位置的新一代，不能把另一位置的两个不同令牌（Token）误当作复用。
+        assert_eq!(slotmap::KeyData::from_ffi(first_token.0 as u64).index(),
+                   slotmap::KeyData::from_ffi(second_token.0 as u64).index());
+    }
     let (submitted_tx, submitted_rx) = bounded(1);
     let batch = mode == "batch";
     runtime.send(async move {
         // 一次同步步骤（synchronous step）完成全部提交；没有等待（await）或其它调度（scheduling）。
         first.close(Ok(())).unwrap();
         if batch { first.close(Ok(())).unwrap(); }
+        // 重复调用 close 会在发送端直接返回。另向唯一连接池（connection pool）实际投递
+        // 首条连接的完整令牌（Token），用超时（TimedOut）区分它和两次正常关闭。
+        let events = pi_tcp::utils::TCP_SOCKET_POOL_SENDER_TAB.read().get(&0).unwrap().clone();
+        events.send((first_token, Err(std::io::ErrorKind::TimedOut.into()))).unwrap();
         second.close(Ok(())).unwrap();
         submitted_tx.send(()).unwrap();
     });

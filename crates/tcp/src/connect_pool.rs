@@ -27,6 +27,7 @@
 //! 真实TCP/SDK专项：`tests/write_queue_metrics_network.rs`；实际OTLP及记录耗时专项：
 //! `tests/write_queue_metrics_otlp.rs`；性能：`benches/write_queue_metrics.rs`。
 
+use std::any::Any;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::cell::UnsafeCell;
@@ -55,7 +56,7 @@ use pi_cancel_timer::Timer;
 use slotmap::{Key, DefaultKey, KeyData, SlotMap};
 
 use crate::{Socket, Stream, SocketAdapter, SocketConfig, SocketEvent, SocketDriver,
-            utils::register_close_sender};
+            utils::{is_builtin_socket, register_close_sender}};
 
 // 内部设计，不进入API docs。WQM-B02/F02/WQM-G01～03：冷准备/本地状态/SDK记录单向协作。
 // run先准备Gauge，首任务真正被owner推进时才建时钟；之后状态只随原pool移动。
@@ -558,8 +559,13 @@ async fn handle_write_event<S, A>(pool: &mut TcpSocketPool<S, A>)
             .sockets
             .lock()
             .get(DefaultKey::from(KeyData::from_ffi(token.0 as u64))) {
-            //写事件指定的连接存在
-            let interest = if let Some(interest) = unsafe { (&*socket.get()).get_interest() } {
+            // TCP-HIB-CLOSE-20261222。写请求可能在关闭前提交、关闭后才被取出。
+            // 所属线程（owner thread）在查询期间只读本代连接，结束借用（borrow）后才改流。
+            let connection = unsafe { &*socket.get() };
+            if is_builtin_socket::<S>() && connection.is_closed() {
+                continue;
+            }
+            let interest = if let Some(interest) = connection.get_interest() {
                 //当前连接有感兴趣的事件
                 interest
             } else {
@@ -625,7 +631,12 @@ async fn handle_poll_events<S, A>(rt: &LocalTaskRuntime<()>,
                 rt.spawn(async move {
                     let mut close_reason = None;
                     {
+                        // 轮询（poll）与任务（task）开始之间可能已处理关闭。此处仍由所属线程
+                        // （owner thread）独占原连接，关闭后不再读取、重新登记或构造回调（callback）。
                         let s = unsafe { (&mut *socket_copy.get()) };
+                        if is_builtin_socket::<S>() && s.is_closed() {
+                            return;
+                        }
                         match s.recv() {
                             Ok(len) => {
                                 //按需接收完成，则重新注册当前Tcp连接关注的事件，并执行已读回调
@@ -689,7 +700,12 @@ async fn handle_poll_events<S, A>(rt: &LocalTaskRuntime<()>,
                 rt.spawn(async move {
                     let mut close_reason = None;
                     {
+                        // 同读事件。所属线程（owner thread）开始处理时再次检查，避免已清理的
+                        // 连接因迟到的写就绪事件执行回调（callback）。见 hibernate_close::test_late_write。
                         let s = unsafe { (&mut *socket_copy.get()) };
+                        if is_builtin_socket::<S>() && s.is_closed() {
+                            return;
+                        }
                         match s.send() {
                             Ok(len) => {
                                 //发送完成，并执行已写回调
@@ -798,8 +814,22 @@ async fn handle_close_event<S, A>(rt: &LocalTaskRuntime<()>,
             let _ = pool.timer.cancel(SlotMapKeyData::from_ffi(timer as u64).into());
         }
 
+        // TCP-HIB-CLOSE-20261222：仅处理本代已移出的内置连接。先解除休眠（Hibernate）
+        // 和积压任务（task）的内部持有，再构造关闭回调（closed callback）。第三方保持原路径。
+        // 安全边界：所属线程（owner thread）持有原连接，注销及定时器的独占借用均已结束。
+        // 清理操作只拥有移出值，通知可重入。回调构造时的通知次数见 hibernate_close::test_cancelled。
+        let connection = unsafe { &*socket.get() };
+        let handle = connection.get_handle();
+        let connection = connection as &dyn Any;
+        if let Some(tcp) = connection.downcast_ref::<crate::connect::TcpSocket>() {
+            let finish = tcp.take_hibernation_on_close();
+            finish();
+        } else if let Some(tls) = connection.downcast_ref::<crate::tls_connect::TlsSocket>() {
+            let finish = tls.take_hibernation_on_close();
+            finish();
+        }
+
         //异步执行已关闭回调
-        let handle = unsafe { (&*socket.get()).get_handle() };
         // 保留原对象（object）的绑定（binding），不在回调（callback）完成后按旧令牌（token）重新查表。
         let context_binding = handle.get_context_binding();
         let closed = if let Err(e) = reason {
