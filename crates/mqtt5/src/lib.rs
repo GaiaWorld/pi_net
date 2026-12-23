@@ -146,7 +146,14 @@ impl Sub {
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError {
+    Offline,
+    Full,
+    Invalid,
+}
 struct Delivery {
+    valid: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     msg: Message,
     ids: Vec<u32>,
 }
@@ -284,18 +291,50 @@ impl Broker {
         ids.sort();
         ids.into_iter().skip(offset).take(limit.min(256)).collect()
     }
+    pub fn is_subscribed(&self, id: Id, filter: &str) -> bool {
+        let state = self.0.state.lock();
+        let Some(client) = state.clients.get(&id) else {
+            return false;
+        };
+        let subs = &state.sessions[client].subs;
+        let mut key = (filter.to_owned(), false);
+        if subs.contains_key(&key) {
+            return true;
+        }
+        key.1 = true;
+        subs.contains_key(&key)
+    }
     pub fn send(&self, id: Id, msg: Message) -> bool {
+        self.try_send(id, msg, None).is_ok()
+    }
+    /// Optional guard runs on the outbound worker, outside the broker lock.
+    pub fn try_send(
+        &self,
+        id: Id,
+        msg: Message,
+        valid: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<(), SendError> {
         if validate_topic(&msg.topic).is_err()
             || msg.expired()
             || msg.payload.len() > self.0.config.max_packet as usize
         {
-            return false;
+            return Err(SendError::Invalid);
         }
-        self.0
-            .state
-            .lock()
-            .peer(id)
-            .is_some_and(|p| p.tx.try_send(Delivery { msg, ids: vec![] }).is_ok())
+        let state = self.0.state.lock();
+        let peer = state.peer(id).ok_or(SendError::Offline)?;
+        peer.tx
+            .try_send(Delivery {
+                msg,
+                ids: vec![],
+                valid,
+            })
+            .map_err(|e| {
+                if e.is_full() {
+                    SendError::Full
+                } else {
+                    SendError::Offline
+                }
+            })
     }
     pub fn close(&self, id: Id) -> bool {
         self.0.state.lock().peer(id).is_some_and(|p| p.tx.close())
@@ -354,6 +393,7 @@ impl Broker {
                 .filter(|m| !m.expired() && pi_topic::matches(filter, &m.topic))
             {
                 pending.push(Delivery {
+                    valid: None,
                     msg: m.clone(),
                     ids: sub.identifier.into_iter().collect(),
                 });
@@ -450,7 +490,11 @@ impl Broker {
             if s.peer(id)
                 .unwrap()
                 .tx
-                .try_send(Delivery { msg: m, ids })
+                .try_send(Delivery {
+                    msg: m,
+                    ids,
+                    valid: None,
+                })
                 .is_ok()
             {
                 r.queued += 1
@@ -617,7 +661,9 @@ mod tests {
     fn managed_and_client_subscriptions_are_independent() {
         let b = Broker::default();
         let (id, out, _) = connect(&b, "one", true);
+        assert!(!b.is_subscribed(id, "a/#"));
         assert!(b.subscribe(id, "a/#"));
+        assert!(b.is_subscribed(id, "a/#"));
         b.add(
             id,
             Sub {

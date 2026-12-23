@@ -86,9 +86,7 @@ impl Client {
                 E::RequestTimerReset {
                     kind: TimerKind::PingreqRecv,
                     duration_ms,
-                } => {
-                    self.deadline = Some(Instant::now() + Duration::from_millis(duration_ms))
-                }
+                } => self.deadline = Some(Instant::now() + Duration::from_millis(duration_ms)),
                 E::RequestTimerCancel(TimerKind::PingreqRecv) => self.deadline = None,
                 E::NotifyPacketReceived(p) => received = Some(p),
                 E::RequestClose => self.done = true,
@@ -196,6 +194,9 @@ impl Client {
         }
     }
     fn deliver(&mut self, d: Delivery) -> Result<(), MqttError> {
+        if d.valid.as_ref().is_some_and(|check| !check()) {
+            return Ok(());
+        }
         let m = d.msg;
         if m.expired() {
             return Ok(());
